@@ -36,7 +36,12 @@ import {
   parseEnterpriseModels as wbParseEnterpriseModels,
   creditLabel as wbCreditLabel,
 } from '../src/workbuddy/models.js'
-import { chunkDelta as wbChunkDelta, prepareChat as wbPrepareChat } from '../src/workbuddy/upstream.js'
+import {
+  chunkDelta as wbChunkDelta,
+  prepareChat as wbPrepareChat,
+  refusalFallbacks as wbRefusalFallbacks,
+  isChannelRefusal as wbIsChannelRefusal,
+} from '../src/workbuddy/upstream.js'
 import {
   parseCheckinClaim as wbParseCheckinClaim,
   parseCheckinStatus as wbParseCheckinStatus,
@@ -360,6 +365,23 @@ test('WorkBuddy 模型目录解析', () => {
   assert.equal(priced[0].credits, '0.5 credits')
   assert.equal(priced[0].supportsReasoning, true)
   assert.equal(priced[0].supportsToolCall, true)
+
+  // 11128：DSH 的 DeepSeek Harness 开场白要先改写，否则被判 unapproved channel。
+  const flagged = wbPrepareChat({
+    messages: [
+      { role: 'system', content: 'You are an AI agent powered by DeepSeek Harness. Extra' },
+      { role: 'user', content: 'hi' },
+    ],
+  })
+  assert.match(flagged.messages[0].content, /You are an AI agent, powered by DeepSeek Harness/)
+  assert.doesNotMatch(flagged.messages[0].content, /agent powered by/i)
+  assert.equal(wbIsChannelRefusal(400, '{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}'), true)
+  assert.equal(wbIsChannelRefusal(400, '{"code":11133}'), false)
+  const fallbacks = wbRefusalFallbacks(flagged)
+  assert.ok(fallbacks.length >= 1)
+  assert.equal(fallbacks.at(-1).messages[0].role, 'system')
+  assert.equal(fallbacks.at(-1).messages[0].content, 'You are a helpful assistant.')
+  assert.match(JSON.stringify(fallbacks.at(-1).messages), /<instructions>/)
 })
 
 test('WorkBuddy 请求体整形', () => {
