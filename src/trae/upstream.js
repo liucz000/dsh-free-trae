@@ -154,6 +154,7 @@ export async function * chatDeltas({ body, account, signal }) {
       const retryable = !emitted
         && error instanceof HttpError
         && error.queue === true
+        && error.status !== 429
         && attempt < MAX_ATTEMPTS
         && (error.retryAfterSeconds === 0 || error.retryAfterSeconds <= 15)
       if (!retryable) throw error
@@ -175,10 +176,17 @@ async function * sendStream({ url, body, region, account, signal }) {
       const info = queueInfoOf(text)
       if (info !== null) {
         throw new HttpError(queueMessage('TRAE', info), {
-          status: 200,
+          status: info.code === '4011' ? 429 : 200,
           body: text.slice(0, 400),
           queue: true,
           retryAfterSeconds: info.retryAfterSeconds,
+        })
+      }
+      if (stream.response.status === 429) {
+        throw new HttpError('TRAE 请求过于频繁（HTTP 429），请稍后重试或切换到其他账号 / 模型', {
+          status: 429,
+          body: text.slice(0, 300),
+          queue: true,
         })
       }
       throw new HttpError(`TRAE 上游 HTTP ${stream.response.status}`, {
@@ -217,7 +225,7 @@ async function * sendStream({ url, body, region, account, signal }) {
           const info = queueInfoOf(payload)
           if (info !== null) {
             throw new HttpError(queueMessage('TRAE', info), {
-              status: 200,
+              status: info.code === '4011' ? 429 : 200,
               body: frame.data.slice(0, 400),
               queue: true,
               retryAfterSeconds: info.retryAfterSeconds,

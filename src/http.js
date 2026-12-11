@@ -17,8 +17,9 @@ export class HttpError extends Error {
 }
 
 /**
- * 递归解析上游的排队/限流响应，兼容 `message` 是 JSON 字符串、`error` 嵌套等情况。
- * 不是排队错误返回 null。
+ * 递归解析上游的排队 / 限流响应，兼容 `message` 是 JSON 字符串、`error` 嵌套等情况。
+ * 覆盖 Qoder 的 10605/RESOURCE_LIMIT 与 TRAE 的 4011 rate limit。
+ * 不是排队/限流错误返回 null。
  */
 export function queueInfoOf(value) {
   const stack = [value]
@@ -26,7 +27,7 @@ export function queueInfoOf(value) {
     const node = stack.pop()
     if (node === null || node === undefined) continue
     if (typeof node === 'string') {
-      if (!/10605|RESOURCE_LIMIT|isQueued/.test(node)) continue
+      if (!/10605|4011|RESOURCE_LIMIT|isQueued|rate limit/i.test(node)) continue
       try {
         stack.push(JSON.parse(node))
       } catch { /* 纯文本，忽略 */ }
@@ -34,17 +35,20 @@ export function queueInfoOf(value) {
     }
     if (typeof node !== 'object') continue
     const code = String(node.code ?? node.errorCode ?? '')
+    const message = typeof node.message === 'string' ? node.message : ''
     const queued = node.isQueued === true
       || String(node.subCode ?? '') === 'RESOURCE_LIMIT'
       || String(node.sub_code ?? '') === 'RESOURCE_LIMIT'
       || code === '10605'
+      || code === '4011'
+      || /rate limit|too many requests/i.test(message)
     if (queued) {
       let retry = Number(node.retryAfterSeconds ?? node.retry_after_seconds ?? 0)
       let modelKey = typeof node.modelKey === 'string' ? node.modelKey : ''
       // 外层只有 code，真正的 retryAfter/modelKey 常塞在 message 字符串里。
-      if ((!Number.isFinite(retry) || retry <= 0 || modelKey === '') && typeof node.message === 'string') {
+      if ((!Number.isFinite(retry) || retry <= 0 || modelKey === '') && message !== '') {
         try {
-          const inner = JSON.parse(node.message)
+          const inner = JSON.parse(message)
           if (inner !== null && typeof inner === 'object') {
             const innerRetry = Number(inner.retryAfterSeconds ?? inner.retry_after_seconds ?? 0)
             if ((!Number.isFinite(retry) || retry <= 0) && Number.isFinite(innerRetry) && innerRetry > 0) retry = innerRetry
@@ -53,6 +57,7 @@ export function queueInfoOf(value) {
         } catch { /* 纯文本，忽略 */ }
       }
       return {
+        code: code !== '' ? code : (message.match(/rate limit/i) !== null ? 'RATE_LIMIT' : ''),
         retryAfterSeconds: Number.isFinite(retry) && retry > 0 ? retry : 0,
         modelKey,
       }
@@ -64,8 +69,11 @@ export function queueInfoOf(value) {
   return null
 }
 
-/** 统一的排队错误文案：给出原因和大约多久后重试，而不是把整段 JSON 抛给用户。 */
+/** 统一的排队 / 限流错误文案：说明原因和下一步，而不是把整段 JSON 抛给用户。 */
 export function queueMessage(label, info) {
+  if (info.code === '4011' || info.code === 'RATE_LIMIT') {
+    return `${label} 请求过于频繁，已被上游限流（code 4011）。请稍后重试，或切换到其他账号 / 模型`
+  }
   const model = info.modelKey !== '' ? `「${info.modelKey}」` : ''
   const wait = info.retryAfterSeconds > 0 ? `，上游建议约 ${info.retryAfterSeconds} 秒后重试` : '，请稍后重试'
   return `${label} 模型${model}当前排队 / 资源受限（RESOURCE_LIMIT）${wait}。这是临时限流，不是配置问题；也可换一个模型或账号`

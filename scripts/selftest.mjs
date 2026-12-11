@@ -187,6 +187,14 @@ test('上游排队错误识别', () => {
   assert.ok(text.includes('dmodel'))
   assert.equal(queueInfoOf('{"message":"普通错误"}'), null)
   assert.equal(queueInfoOf({ statusCodeValue: 200 }), null)
+
+  // TRAE 的限流：code 4011 + 纯文本 message。
+  const limited = queueInfoOf({ code: 4011, message: "We're sorry, your requests have exceeded the rate limit. Please wait and try again later." })
+  assert.equal(limited.code, '4011')
+  const limitedText = queueMessage('TRAE', limited)
+  assert.ok(limitedText.includes('限流'))
+  assert.ok(limitedText.includes('4011'))
+  assert.ok(!limitedText.includes('RESOURCE_LIMIT'))
 })
 
 test('签到时间与到期判定', () => {
