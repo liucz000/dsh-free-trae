@@ -1,11 +1,11 @@
 /**
  * 积分查询 / 每日签到的编排与定时调度（Host 侧）。
  *
- *  - {@link collectCredits}：把 TRAE 所有账号的可用积分各查一遍，单账号失败只影响它自己。
+ *  - {@link collectCredits}：把每个渠道全部账号的可用积分各查一遍，单账号失败只影响它自己。
  *  - {@link createCheckinRunner}：手动 / 定时共用的签到执行器（同一时刻只跑一轮）。
- *  - {@link startCheckinScheduler}：60 秒看一次表，到了设定时刻且今天还没跑过就补跑。
+ *  - {@link startCheckinScheduler}：定时看表，到了设定时刻且今天还没跑过就补跑。
  *
- * 签到结果与开关落在 `~/.dsh/free-trae/settings.json`（由 store 管理），重启后仍在。
+ * TRAE 与 WorkBuddy 的开关、结果完全独立：同一份 settings.json 里各占一个键。
  *
  * @module src/checkin.js
  */
@@ -15,8 +15,13 @@ import {
   fetchCredits as traeFetchCredits,
   runCheckin as traeRunCheckin,
 } from './trae/credits.js'
+import { ensureFresh as workbuddyEnsureFresh, isApiKey as workbuddyIsApiKey } from './workbuddy/auth.js'
+import {
+  fetchCredits as workbuddyFetchCredits,
+  runCheckin as workbuddyRunCheckin,
+} from './workbuddy/credits.js'
 
-const PROVIDERS = ['trae']
+export const PROVIDERS = ['trae', 'workbuddy']
 const TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/
 
 function textOf(error) {
@@ -58,36 +63,53 @@ export function isCheckinDue(checkin, now = new Date()) {
   return minutesOfDay(now) >= target
 }
 
-function freshFor(account, store, signal) {
-  return traeEnsureFresh(account, { store, signal })
+function freshFor(provider, account, store, signal) {
+  return provider === 'workbuddy'
+    ? workbuddyEnsureFresh(account, { store, signal })
+    : traeEnsureFresh(account, { store, signal })
 }
 
-function checkinFor(account, signal) {
-  return traeRunCheckin(account, { signal })
+function checkinFor(provider, account, store, signal) {
+  return provider === 'workbuddy'
+    ? workbuddyRunCheckin(account, { store, signal })
+    : traeRunCheckin(account, { signal })
 }
 
-function creditsFor(account, signal) {
-  return traeFetchCredits(account, { signal })
+function creditsFor(provider, account, store, signal) {
+  return provider === 'workbuddy'
+    ? workbuddyFetchCredits(account, { store, signal })
+    : traeFetchCredits(account, { signal })
+}
+
+/**
+ * 该账号是否根本不支持积分/签到；支持返回空串。
+ * TRAE 只有国服实测过；WorkBuddy 的 API Key 读不到积分也不能签到。
+ */
+export function unsupportedReason(provider, account) {
+  if (provider === 'trae' && account?.region !== 'cn') return 'TRAE 国际服暂不支持'
+  if (provider === 'workbuddy' && workbuddyIsApiKey(account)) return 'API Key 不支持'
+  return ''
 }
 
 /**
  * 查询全部账号的积分。
- * @returns {{at:number, trae:Array}}
+ * @returns {{at:number, trae:Array, workbuddy:Array}}
  */
 export async function collectCredits({ store, signal } = {}) {
-  const out = { at: Date.now(), trae: [] }
+  const out = { at: Date.now(), trae: [], workbuddy: [] }
   for (const provider of PROVIDERS) {
     for (const row of store.list(provider)) {
-      if (provider === 'trae' && row.region !== 'cn') {
-        out.trae.push({
+      const reason = unsupportedReason(provider, row)
+      if (reason !== '') {
+        out[provider].push({
           id: row.id, name: row.name ?? '', remaining: null, exceeded: false,
-          error: 'TRAE 国际服暂不支持积分查询', at: Date.now(),
+          error: `${reason}积分查询`, at: Date.now(),
         })
         continue
       }
       try {
-        const account = await freshFor(row, store, signal)
-        const value = await creditsFor(account, signal)
+        const account = await freshFor(provider, row, store, signal)
+        const value = await creditsFor(provider, account, store, signal)
         out[provider].push({
           id: row.id, name: row.name ?? '',
           remaining: value.remaining, exceeded: value.exceeded === true,
@@ -105,20 +127,21 @@ export async function collectCredits({ store, signal } = {}) {
   return out
 }
 
-/** 对 TRAE 的全部账号各跑一次签到；单个账号失败不影响其它。 */
+/** 对每个渠道的全部账号各跑一次签到；单个账号失败不影响其它。 */
 export async function runAllCheckins({ store, logger, signal, providers = PROVIDERS } = {}) {
   const results = []
   for (const provider of providers) {
     if (!PROVIDERS.includes(provider)) continue
     for (const row of store.list(provider)) {
       const base = { provider, id: row.id, name: row.name ?? row.uid ?? row.id }
-      if (provider === 'trae' && row.region !== 'cn') {
-        results.push({ ...base, status: 'unsupported', amount: 0, message: 'TRAE 国际服暂不支持签到' })
+      const reason = unsupportedReason(provider, row)
+      if (reason !== '') {
+        results.push({ ...base, status: 'unsupported', amount: 0, message: `${reason}签到` })
         continue
       }
       try {
-        const account = await freshFor(row, store, signal)
-        const result = await checkinFor(account, signal)
+        const account = await freshFor(provider, row, store, signal)
+        const result = await checkinFor(provider, account, store, signal)
         results.push({ ...base, ...result })
       } catch (error) {
         logger?.warn?.(`[free-trae] ${provider} 签到失败（${base.name}）：${textOf(error)}`)
@@ -152,7 +175,7 @@ export function createCheckinRunner({ store, logger }) {
           lastRunAt: at,
           lastTrigger: trigger,
           lastResults: own,
-          lastDay: own.length > 0 ? localDay(new Date(at)) : current[provider].lastDay,
+          lastDay: own.length > 0 ? localDay(new Date(at)) : current[provider]?.lastDay ?? '',
         }
       }
       const next = store.updateSettings({ checkin })

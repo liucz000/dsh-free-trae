@@ -24,7 +24,25 @@ import {
   parseCredits as parseTraeCredits,
   sessionIdFor,
 } from '../src/trae/credits.js'
-import { isCheckinDue, localDay, normalizeTime, parseMinutes } from '../src/checkin.js'
+import {
+  apiHeaders as wbApiHeaders,
+  apiKeyAccount as wbApiKeyAccount,
+  mergeAuth as wbMergeAuth,
+  needsRefresh as wbNeedsRefresh,
+  tokenClaims as wbTokenClaims,
+} from '../src/workbuddy/auth.js'
+import {
+  parseConfigModels as wbParseConfigModels,
+  parseEnterpriseModels as wbParseEnterpriseModels,
+} from '../src/workbuddy/models.js'
+import { chunkDelta as wbChunkDelta, prepareChat as wbPrepareChat } from '../src/workbuddy/upstream.js'
+import {
+  parseCheckinClaim as wbParseCheckinClaim,
+  parseCheckinStatus as wbParseCheckinStatus,
+  parseCredits as wbParseCredits,
+  parseEnterpriseUsage as wbParseEnterpriseUsage,
+} from '../src/workbuddy/credits.js'
+import { isCheckinDue, localDay, normalizeTime, parseMinutes, unsupportedReason } from '../src/checkin.js'
 
 let passed = 0
 function test(name, fn) {
@@ -287,6 +305,212 @@ test('倍率展示文本（含原价箭头）', () => {
   assert.equal(priceText({ priceFactor: 0, originalPriceFactor: 0.1 }), '×0.1→免费')
   assert.equal(priceText({ priceFactor: 0.5, originalPriceFactor: 0.5 }), '×0.5')
   assert.equal(priceText({ priceFactor: null }), '')
+})
+
+function jwt(payload) {
+  const part = value => Buffer.from(JSON.stringify(value)).toString('base64url')
+  return `${part({ alg: 'RS256', typ: 'JWT' })}.${part(payload)}.signature`
+}
+
+test('WorkBuddy 模型目录解析', () => {
+  const models = wbParseConfigModels({
+    data: {
+      models: [
+        { id: 'glm-5', name: 'GLM-5', maxInputTokens: 200_000 },
+        { id: 'img-1', name: 'Image', tags: ['text-to-image'] },
+        { id: 'ds-4', name: 'DeepSeek V4' },
+        { id: 'vid-1', tags: ['image-to-video'] },
+      ],
+      agents: [{ name: 'cli', models: ['ds-4', 'glm-5', 'img-1'] }],
+    },
+  })
+  // 顺序按 cli agent，媒体模型被过滤。
+  assert.deepEqual(models.map(model => model.id), ['ds-4', 'glm-5'])
+  assert.equal(models[0].name, 'DeepSeek V4')
+  assert.equal(models[1].contextWindow, 200_000)
+  // 没有 cli 顺序时保持目录顺序；空目录返回空数组。
+  assert.deepEqual(wbParseConfigModels({ models: [{ id: 'b' }, { id: 'a' }] }).map(model => model.id), ['b', 'a'])
+  assert.deepEqual(wbParseConfigModels({}), [])
+  // 回落接口：{models} 与裸数组都接受，同样过滤媒体模型。
+  assert.deepEqual(wbParseEnterpriseModels({ models: [{ id: 'x', tags: ['image-to-video'] }, { id: 'y' }] }).map(model => model.id), ['y'])
+  assert.deepEqual(wbParseEnterpriseModels([{ id: 'z' }]).map(model => model.id), ['z'])
+})
+
+test('WorkBuddy 请求体整形', () => {
+  const body = wbPrepareChat({
+    model: 'glm-5',
+    max_completion_tokens: 128,
+    messages: [
+      { role: 'developer', content: 'be brief' },
+      { role: 'user', content: 'hi' },
+    ],
+    tools: [{
+      type: 'function',
+      function: {
+        name: 'f',
+        description: 'demo',
+        parameters: {
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          $id: 'x',
+          type: 'object',
+          properties: {
+            q: { type: 'string', pattern: '^a', format: 'uri', minLength: 2, description: 'query' },
+            list: { type: 'array', items: [{ type: 'string' }, { type: 'number' }], minItems: 1 },
+            mode: { enum: ['a', 'b'] },
+          },
+          required: ['q', 123],
+          additionalProperties: false,
+        },
+      },
+    }],
+    tool_choice: { type: 'function', function: { name: 'f' } },
+  })
+  assert.equal(body.stream, true)
+  assert.equal(body.max_tokens, 128)
+  assert.equal(body.max_completion_tokens, undefined)
+  assert.equal(body.messages[0].role, 'system')
+  assert.equal(body.messages[0].content, 'be brief')
+  const parameters = body.tools[0].function.parameters
+  assert.equal(parameters.$schema, undefined)
+  assert.equal(parameters.$id, undefined)
+  assert.deepEqual(parameters.properties.q, { type: 'string', description: 'query' })
+  assert.deepEqual(parameters.properties.list.items, { type: 'string' })
+  assert.equal(parameters.properties.list.minItems, undefined)
+  assert.deepEqual(parameters.properties.mode, { enum: ['a', 'b'] })
+  assert.deepEqual(parameters.required, ['q'])
+  assert.equal(parameters.additionalProperties, false)
+  assert.equal(body.tool_choice, 'f')
+
+  // 首条不是 system 时补一条；没有工具时不留空数组。
+  const plain = wbPrepareChat({ model: 'm', messages: [{ role: 'user', content: 'hi' }] })
+  assert.deepEqual(plain.messages[0], { role: 'system', content: 'You are a helpful assistant.' })
+  assert.equal(plain.messages.length, 2)
+  assert.equal(plain.tools, undefined)
+  assert.equal(plain.tool_choice, undefined)
+  // 数组没有 items 时补空 schema，避免上游 11133。
+  assert.deepEqual(wbPrepareChat({ model: 'm', tools: [{ type: 'function', function: { name: 'g', parameters: { type: 'array' } } }] })
+    .tools[0].function.parameters,
+  { type: 'object', properties: {} })
+})
+
+test('WorkBuddy SSE chunk 解析', () => {
+  assert.deepEqual(wbChunkDelta({ choices: [{ index: 0, delta: { content: 'he' } }] }), { content: 'he' })
+  assert.deepEqual(wbChunkDelta({ choices: [{ index: 0, delta: { reasoning_content: 'think' } }] }), { reasoning: 'think' })
+  assert.deepEqual(wbChunkDelta({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'f', arguments: '{"a"' } }] } }] }), {
+    toolCalls: [{ index: 0, id: 'c1', name: 'f', arguments: '{"a"' }],
+  })
+  assert.deepEqual(
+    wbChunkDelta({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 3, completion_tokens: 4 } }),
+    { finishReason: 'tool_calls', usage: { prompt_tokens: 3, completion_tokens: 4 } },
+  )
+  assert.deepEqual(wbChunkDelta({ choices: [{ index: 0, delta: {} }] }), {})
+  assert.deepEqual(wbChunkDelta({}), {})
+})
+
+test('WorkBuddy 积分与签到解析', () => {
+  assert.deepEqual(wbParseCredits({ TotalCredits: 1234, IsPaidUser: true }), { remaining: 1234, exceeded: false, plan: 'Pro' })
+  assert.deepEqual(
+    wbParseCredits({ SubscriptionPackageName: '标准版', CreditGroups: [{ CycleRemainCapacity: 10 }, { CycleRemainCapacity: 5 }] }),
+    { remaining: 15, exceeded: false, plan: '标准版' },
+  )
+  // 只有 Packages 时求和；总额为 0 视为用尽。
+  assert.deepEqual(wbParseCredits({ Packages: [{ CycleRemainCapacity: 7 }] }), { remaining: 7, exceeded: false, plan: '免费版' })
+  assert.deepEqual(wbParseCredits({ TotalCredits: 0 }), { remaining: 0, exceeded: true, plan: '免费版' })
+  assert.equal(wbParseCredits({}), null)
+  assert.deepEqual(wbParseEnterpriseUsage({ limitNum: 100, credit: 30 }), { remaining: 70, exceeded: false, plan: '企业版' })
+  assert.equal(wbParseEnterpriseUsage({}), null)
+
+  assert.deepEqual(
+    wbParseCheckinStatus({ active: true, today_checked_in: true, daily_credit: 50, streak_days: 3, today_credit: 50 }),
+    { active: true, checkedIn: true, dailyCredit: 50, todayCredit: 50, streakDays: 3 },
+  )
+  assert.equal(wbParseCheckinStatus({ active: true, todayCheckedIn: false, daily_credit: 20 }).checkedIn, false)
+  assert.equal(wbParseCheckinStatus(null), null)
+  assert.deepEqual(wbParseCheckinClaim({ credit: 20, streak_days: 4, message: 'ok' }), { credit: 20, streakDays: 4, message: 'ok' })
+})
+
+test('WorkBuddy API Key 头与 refresh 判定', () => {
+  const key = 'sk-abcd1234efgh5678'
+  const account = wbApiKeyAccount(key)
+  const headers = wbApiHeaders(account)
+  assert.equal(headers.authorization, `Bearer ${key}`)
+  assert.equal(headers['x-api-key'], key)
+  assert.equal(headers['x-user-id'], 'anonymous_efgh5678')
+  assert.equal(headers['x-product'], 'SaaS')
+  assert.equal(headers['x-ide-type'], 'WorkBuddy')
+  assert.equal(headers['user-agent'], 'WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0')
+  const chat = wbApiHeaders(account, { chat: true, json: true })
+  assert.equal(chat['content-type'], 'application/json')
+  assert.equal(chat['x-agent-intent'], 'craft')
+  assert.equal(chat['x-stainless-timeout'], '1200')
+
+  const oauth = wbApiHeaders({
+    uid: 'u-1',
+    enterpriseId: 'ent-1',
+    auth: { accessToken: 'tk', refreshToken: 'rt', source: 'oauth', domain: 'tencent.sso.codebuddy.cn' },
+  })
+  assert.equal(oauth['x-user-id'], 'u-1')
+  assert.equal(oauth['x-enterprise-id'], 'ent-1')
+  assert.equal(oauth['x-tenant-id'], 'ent-1')
+  assert.equal(oauth['x-domain'], 'tencent.sso.codebuddy.cn')
+
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const access = jwt({ sub: 'u-1', exp })
+  const session = { id: 'workbuddy-u-1', uid: 'u-1', auth: { accessToken: access, refreshToken: jwt({ exp }), source: 'oauth', expiresAt: exp * 1000 } }
+  assert.deepEqual(wbTokenClaims(access), { sub: 'u-1', exp })
+  assert.equal(wbNeedsRefresh(session), false)
+  // 到期前 60 秒开始续期。
+  assert.equal(wbNeedsRefresh({ ...session, auth: { ...session.auth, expiresAt: Date.now() + 30_000 } }), true)
+  // 没有 expiresAt 时按 JWT exp 判断。
+  assert.equal(wbNeedsRefresh({ ...session, auth: { ...session.auth, expiresAt: 0 } }), false)
+  assert.equal(
+    wbNeedsRefresh({ ...session, auth: { ...session.auth, expiresAt: 0, accessToken: jwt({ exp: Math.floor(Date.now() / 1000) + 30 }) } }),
+    true,
+  )
+  // API Key 与没有 refreshToken 的账号都不主动续期。
+  assert.equal(wbNeedsRefresh({ ...session, auth: { ...session.auth, source: 'api-key' } }), false)
+  assert.equal(wbNeedsRefresh({ ...session, auth: { ...session.auth, refreshToken: '' } }), false)
+
+  const merged = wbMergeAuth({ accessToken: 'old', refreshToken: 'rt-old', source: 'oauth' }, { accessToken: access, refreshToken: 'rt-new' })
+  assert.equal(merged.accessToken, access)
+  assert.equal(merged.refreshToken, 'rt-new')
+  assert.equal(merged.expiresAt, exp * 1000)
+  assert.equal(merged.source, 'oauth')
+
+  const publicKey = publicAccount('workbuddy', account)
+  assert.equal(publicKey.mode, 'api-key')
+  assert.equal(publicKey.canRefresh, false)
+  assert.equal(publicKey.uid, 'anonymous_****')
+  assert.equal(publicKey.accessToken, undefined)
+  assert.equal(JSON.stringify(publicKey).includes('efgh5678'), false)
+  const publicOauth = publicAccount('workbuddy', {
+    id: 'workbuddy-u1', uid: 'u1', name: 'A', auth: { accessToken: 'x', refreshToken: 'y', source: 'oauth', expiresAt: 1234 },
+  })
+  assert.equal(publicOauth.mode, 'oauth')
+  assert.equal(publicOauth.canRefresh, true)
+  assert.equal(publicOauth.expiresAt, 1234)
+  assert.equal(publicOauth.accessToken, undefined)
+  assert.equal(publicOauth.refreshToken, undefined)
+  assert.equal(unsupportedReason('workbuddy', account), 'API Key 不支持')
+  assert.equal(unsupportedReason('trae', { region: 'sg' }), 'TRAE 国际服暂不支持')
+  assert.equal(unsupportedReason('trae', { region: 'cn' }), '')
+})
+
+test('WorkBuddy 账号库与独立签到设置', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tq-wb-'))
+  const store = createStore({ home })
+  const account = wbApiKeyAccount('sk-abcd1234efgh5678')
+  store.add('workbuddy', account)
+  assert.equal(store.current('workbuddy').id, account.id)
+  assert.equal(store.current('trae'), null)
+  assert.equal(store.snapshot().workbuddy.length, 1)
+  assert.deepEqual(store.snapshot().workbuddy[0].uid, 'anonymous_****')
+  const next = store.updateSettings({ checkin: { workbuddy: { enabled: true, time: '07:05' } } })
+  assert.equal(next.checkin.workbuddy.enabled, true)
+  assert.equal(next.checkin.workbuddy.time, '07:05')
+  assert.equal(next.checkin.trae.enabled, false)
+  assert.equal(store.settings().checkin.workbuddy.time, '07:05')
+  fs.rmSync(home, { recursive: true, force: true })
 })
 
 console.log(`\n全部通过（${passed} 项）。`)

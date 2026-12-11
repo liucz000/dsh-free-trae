@@ -1,8 +1,9 @@
 /**
  * dsh-free-trae — 浏览器半身。
  *
- * 在设置页注册一个 "TRAE" 分区：
- *   TRAE  : 选区域 → 生成授权链接 → 粘贴回调地址 → 完成登录
+ * 在设置页注册一个分区，里面是两张卡片：
+ *   TRAE      : 选区域 → 生成授权链接 → 粘贴回调地址 → 完成登录
+ *   WorkBuddy : 浏览器授权（自动轮询）或 API Key → 账号 / 积分 / 签到
  *
  * 数据全部走同源 `/api/free-trae/*`，不直接碰 token 之外的宿主 API。
  * 颜色只用宿主的 dsw-alias 主题变量，跟随亮/暗色。
@@ -263,18 +264,22 @@ window.__ModuleLoader__.load({
             ? S.pill
             : (result.status === 'ok' || result.status === 'already'
               ? S.pillOk
-              : (result.status === 'pending' || result.status === 'ineligible' ? S.pill : S.pillBad))
+              : (result.status === 'pending' || result.status === 'ineligible' || result.status === 'unsupported' ? S.pill : S.pillBad))
+          const isWorkbuddy = provider === 'workbuddy'
+          const meta = (isWorkbuddy
+            ? [row.mode === 'api-key' ? 'API Key' : 'OAuth 登录', row.enterpriseId ? '企业账号' : '', row.uid]
+            : [row.region === 'cn' ? '国内' : (row.region === 'global' ? '国际' : row.region), row.uid])
+            .filter(value => typeof value === 'string' && value !== '')
+            .join(' · ')
           return h('div', { key: row.id, style: S.account },
             h('div', { style: S.accountText },
               h('div', { style: S.nameLine },
                 h('span', { style: S.name }, row.name || row.uid),
+                isWorkbuddy ? h('span', { style: S.pill }, row.mode === 'api-key' ? 'API Key' : 'OAuth') : null,
                 h('span', { style: S.pill }, `积分 ${creditsText}`),
                 result !== undefined ? h('span', { style: tone }, checkinLabel(result, true)) : null,
               ),
-              h('div', { style: S.subtle },
-                row.region === 'cn' ? '国内' : (row.region === 'global' ? '国际' : row.region),
-                row.uid ? ` · ${row.uid}` : '',
-              ),
+              h('div', { style: S.subtle }, meta),
               h('div', { style: S.subtle }, expiryText(row), row.refreshable ? ' · 可续期' : ' · 不可续期'),
             ),
             h('div', { style: S.row },
@@ -297,9 +302,8 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function CheckinControls({ provider, summary, busy, setBusy, setNotice, reload }) {
+    function CheckinControls({ provider, summary, busy, setBusy, setNotice, reload, label = 'TRAE', hint }) {
       const cfg = summary?.checkin?.[provider] ?? {}
-      const label = 'TRAE'
       const [enabled, setEnabled] = useState(cfg.enabled === true)
       const [time, setTime] = useState(typeof cfg.time === 'string' ? cfg.time : '09:00')
 
@@ -353,7 +357,7 @@ window.__ModuleLoader__.load({
             h('span', { style: S.subtle }, enabled ? `每天 ${time}` : '定时关'),
           ),
         ),
-        h('p', { style: S.hint }, '只对 TRAE 国服生效；国际服会显示「不支持」。开启后 DSH 需保持运行。'),
+        h('p', { style: S.hint }, hint ?? '只对 TRAE 国服生效；国际服会显示「不支持」。开启后 DSH 需保持运行。'),
         h('div', { style: S.row },
           h('input', {
             type: 'time', style: { ...S.input, flex: '0 1 120px', minWidth: '110px' },
@@ -469,6 +473,134 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function WorkBuddyCard({ summary, credits, creditsLoading, busy, setBusy, setNotice, reload }) {
+      const accounts = summary?.accounts?.workbuddy ?? []
+      const activeId = summary?.accounts?.active?.workbuddy ?? ''
+      const checkin = summary?.checkin?.workbuddy ?? {}
+      const [pending, setPending] = useState(null)
+      const [pollNote, setPollNote] = useState('')
+      const [apiKey, setApiKey] = useState('')
+
+      useEffect(() => {
+        if (pending === null) return undefined
+        let alive = true
+        const timer = setInterval(async () => {
+          try {
+            const value = await api(`/workbuddy/login/poll?id=${encodeURIComponent(pending.sessionId)}`)
+            if (!alive) return
+            if (value.status === 'ok') {
+              setPending(null)
+              setNotice(`已接入 ${value.account?.name ?? 'WorkBuddy'}。`)
+              await reload()
+            } else {
+              setPollNote('等待浏览器完成登录…')
+            }
+          } catch (error) {
+            if (!alive) return
+            setPending(null)
+            setNotice(`WorkBuddy 登录失败：${error.message}`)
+          }
+        }, 1500)
+        return () => { alive = false; clearInterval(timer) }
+      }, [pending, reload, setNotice])
+
+      const startOauth = async () => {
+        setBusy('wb-url'); setNotice(''); setPollNote('等待浏览器完成登录…')
+        try {
+          const value = await api('/workbuddy/login/url', { method: 'POST', body: {} })
+          setPending({ sessionId: value.sessionId, url: value.url })
+          try { window.open(value.url, '_blank', 'noopener,noreferrer') } catch { /* 地址已显示在下面 */ }
+        } catch (error) {
+          setNotice(`生成 WorkBuddy 登录链接失败：${error.message}`)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const saveKey = async () => {
+        if (apiKey.trim() === '') { setNotice('请先粘贴 WorkBuddy API Key'); return }
+        setBusy('wb-key'); setNotice('')
+        try {
+          await api('/workbuddy/login/apikey', { method: 'POST', body: { apiKey: apiKey.trim() } })
+          setApiKey('')
+          setNotice('已接入 WorkBuddy API Key（只能对话，不支持积分与签到）。')
+          await reload()
+        } catch (error) {
+          setNotice(`API Key 保存失败：${error.message}`)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const act = async (path, body) => {
+        setBusy('wb-act'); setNotice('')
+        try {
+          await api(path, { method: 'POST', body })
+          await reload()
+        } catch (error) {
+          setNotice(error.message)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h('section', { style: S.card },
+        h('div', { style: S.head },
+          h('h3', { style: S.title }, 'WorkBuddy'),
+          h('span', { style: S.tag }, 'www.workbuddy.cn'),
+        ),
+        h('p', { style: S.hint },
+          '推荐浏览器授权：点下面的按钮后浏览器会打开 WorkBuddy 登录页，登录完成后本页会自动接上（不用回填链接，5 分钟内有效）。',
+        ),
+        h('div', { style: S.row },
+          h('button', { type: 'button', style: S.primary, disabled: busy !== '', onClick: startOauth },
+            busy === 'wb-url' ? '生成中…' : (pending !== null ? '重新生成授权链接' : '浏览器授权登录'),
+          ),
+        ),
+        pending !== null ? h('div', { style: { display: 'grid', gap: '8px' } },
+          h('p', { style: S.hint }, '浏览器没有自动打开时，手动复制这个地址：'),
+          h('p', { style: { ...S.notice, ...S.mono } }, pending.url),
+          h('p', { style: S.subtle }, pollNote),
+          h('button', { type: 'button', style: S.ghost, disabled: busy !== '', onClick: () => setPending(null) }, '取消'),
+        ) : null,
+        h('div', { style: S.divider }),
+        h('div', { style: { display: 'grid', gap: '8px' } },
+          h('h4', { style: S.subTitle }, 'API Key 登录'),
+          h('p', { style: S.hint },
+            '在 https://www.workbuddy.cn/profile/keys 生成后粘贴到这里。API Key 只能对话，查不到积分、也不能签到。',
+          ),
+          h('div', { style: S.row },
+            h('input', {
+              style: S.input,
+              type: 'password',
+              value: apiKey,
+              placeholder: '粘贴 WorkBuddy API Key',
+              spellCheck: false,
+              disabled: busy !== '',
+              onChange: event => setApiKey(event.target.value),
+            }),
+            h('button', { type: 'button', style: S.button, disabled: busy !== '', onClick: saveKey },
+              busy === 'wb-key' ? '保存中…' : '保存并登录',
+            ),
+          ),
+        ),
+        h('div', { style: S.divider }),
+        h(Stats, { provider: 'workbuddy', accounts, credits, checkin }),
+        h(AccountRows, {
+          provider: 'workbuddy', rows: accounts, activeId, credits, creditsLoading, checkin, busy,
+          onSelect: (provider, id) => act('/accounts/active', { provider, id }),
+          onRemove: (provider, id) => act('/accounts/remove', { provider, id }),
+          onRefresh: (provider, id) => act('/accounts/refresh', { provider, id }),
+        }),
+        h('div', { style: S.divider }),
+        h(CheckinControls, {
+          provider: 'workbuddy', summary, busy, setBusy, setNotice, reload,
+          label: 'WorkBuddy',
+          hint: '只有浏览器授权的账号能签到；API Key 账号会显示「不支持」。开启后 DSH 需保持运行。',
+        }),
+      )
+    }
+
     function SettingsPage() {
       const [summary, setSummary] = useState(null)
       const [credits, setCredits] = useState(null)
@@ -500,8 +632,8 @@ window.__ModuleLoader__.load({
       return h('div', { style: S.page },
         h('div', { style: S.head },
           h('div', {},
-            h('h2', { style: { ...S.title, fontSize: '16px' } }, 'TRAE 登录'),
-            h('p', { style: S.hint }, '只维护 TRAE 的账号。账号与 token 保存在本机 ~/.dsh/free-trae/accounts.json（0600）。'),
+            h('h2', { style: { ...S.title, fontSize: '16px' } }, 'TRAE 与 WorkBuddy 登录'),
+            h('p', { style: S.hint }, '账号与 token 保存在本机 ~/.dsh/free-trae/accounts.json（0600）。'),
           ),
           h('button', { type: 'button', style: S.ghost, onClick: () => { void reload() } }, '刷新'),
         ),
@@ -509,9 +641,10 @@ window.__ModuleLoader__.load({
         notice !== '' ? h('p', { style: S.notice }, notice) : null,
         h('div', { style: S.grid },
           h(TraeCard, { summary, credits, creditsLoading, busy, setBusy, setNotice, reload }),
+          h(WorkBuddyCard, { summary, credits, creditsLoading, busy, setBusy, setNotice, reload }),
         ),
         h('p', { style: S.subtle },
-          '登录后，TRAE 的模型会出现在模型选择器里；仅有官方公布积分消耗速度的模型会带倍率。上游协议随时可能变化；不要把主账号用在这里。',
+          '登录后，两个渠道的模型都会出现在模型选择器里；TRAE 仅有官方公布积分消耗速度的模型会带倍率。上游协议随时可能变化；不要把主账号用在这里。',
         ),
       )
     }
@@ -523,7 +656,7 @@ window.__ModuleLoader__.load({
         name: 'settings.section',
         id: 'dsh-free-trae',
         order: 36,
-        label: () => 'TRAE',
+        label: () => 'TRAE / WorkBuddy',
         locale: NS,
       }, () => h(SettingsPage)))
     }

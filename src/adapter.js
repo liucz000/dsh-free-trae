@@ -1,5 +1,5 @@
 /**
- * 宿主 LLM 适配器：只注册 trae 一个 provider。
+ * 宿主 LLM 适配器：注册 trae / workbuddy 两个 provider。
  *
  * 负责把宿主的一次生成请求落到某个账号上：
  *  1. 选账号（选中优先，失败再试一个）→ 临期续期；
@@ -18,8 +18,14 @@ import {
 } from './trae/auth.js'
 import { fetchModels as traeFetchModels, FALLBACK_MODELS, priceFactorFor } from './trae/models.js'
 import { chatDeltas as traeChatDeltas, prepareBody as traePrepareBody } from './trae/upstream.js'
+import {
+  ensureFresh as workbuddyEnsureFresh,
+  refreshAccount as workbuddyRefreshAccount,
+} from './workbuddy/auth.js'
+import { fetchModels as workbuddyFetchModels } from './workbuddy/models.js'
+import { chatDeltas as workbuddyChatDeltas, prepareChat as workbuddyPrepareChat } from './workbuddy/upstream.js'
 
-const LABELS = { trae: 'TRAE' }
+const LABELS = { trae: 'TRAE', workbuddy: 'WorkBuddy' }
 const IMAGE_PRICING = Object.freeze({
   priceImages(images) {
     return images.map(image => (image?.offloaded === true
@@ -29,7 +35,7 @@ const IMAGE_PRICING = Object.freeze({
 })
 
 function baseModelId(model) {
-  return String(model ?? '').replace(/\([^()]+\)\s*$/, '').trim().replace(/^trae[:/]/, '')
+  return String(model ?? '').replace(/\([^()]+\)\s*$/, '').trim().replace(/^(?:trae|workbuddy)[:/]/, '')
 }
 
 function errorMessage(error) {
@@ -89,21 +95,26 @@ export function createAdapter({ store, logger = console } = {}) {
     return [...active, ...rows.filter(row => row.id !== activeId)]
   }
 
-  async function ensure(account) {
-    return traeEnsureFresh(account, { store })
+  async function ensure(provider, account) {
+    return provider === 'workbuddy'
+      ? workbuddyEnsureFresh(account, { store })
+      : traeEnsureFresh(account, { store })
   }
 
-  async function forceRefresh(account) {
-    return traeRefreshAccount(account, { store })
+  async function forceRefresh(provider, account) {
+    return provider === 'workbuddy'
+      ? workbuddyRefreshAccount(account, { store })
+      : traeRefreshAccount(account, { store })
   }
 
   function buildMessages(options) {
     return toOpenAiMessages(options.messages)
   }
 
-  function buildBaseBody(options, messages) {
+  function buildBaseBody(options, messages, provider) {
     const body = { model: baseModelId(options.model), messages, stream: true }
-    const tools = toToolDefs(options.tools, { stringify: true })
+    // TRAE 要求 tools[].function.parameters 是 JSON 字符串；WorkBuddy 要对象。
+    const tools = toToolDefs(options.tools, { stringify: provider === 'trae' })
     if (tools.length > 0) {
       body.tools = tools
       if (options.toolChoice !== undefined) body.tool_choice = options.toolChoice
@@ -197,14 +208,55 @@ export function createAdapter({ store, logger = console } = {}) {
     }
   }
 
+  /** WorkBuddy 模型 → 宿主条目。上游不给倍率，不画价格标签。 */
+  function workbuddyModelInfo(provider, model) {
+    return {
+      provider,
+      id: model.id,
+      name: model.name !== '' ? model.name : model.id,
+      description: 'WorkBuddy 内置模型',
+      inputModalities: ['text'],
+    }
+  }
+
+  async function listWorkbuddyModels(provider) {
+    const account = store.current('workbuddy')
+    if (account === null || account === undefined) {
+      // 空分组会被宿主丢掉；这里只记日志，前端提示用户先登录。
+      logger.warn?.('[free-trae] WorkBuddy 未登录，模型目录为空')
+      return []
+    }
+    const models = await workbuddyFetchModels(account, { logger })
+    return models.map(model => workbuddyModelInfo(provider, model))
+  }
+
+  async function resolveWorkbuddy(provider, model) {
+    const id = baseModelId(model)
+    const account = store.current('workbuddy')
+    let entry
+    if (account !== null && account !== undefined) {
+      try {
+        entry = (await workbuddyFetchModels(account, { logger })).find(item => item.id === id)
+      } catch { /* 用默认容量 */ }
+    }
+    return {
+      provider,
+      id,
+      name: entry?.name ?? id,
+      inputModalities: ['text'],
+      context: { contextWindow: entry?.contextWindow || 131_072 },
+      defaultMaxTokens: 32_768,
+    }
+  }
+
   function resolveModel(provider, model) {
-    return resolveTrae(provider, model)
+    return provider === 'workbuddy' ? resolveWorkbuddy(provider, model) : resolveTrae(provider, model)
   }
 
   async function * stream(options, provider = options?.provider, model = options?.model) {
     // 宿主有两条调用路径：prepareCall 闭包会显式传 provider/model，
     // 而 LlmRuntime 也可能直接 adapter.stream(options)——此时只能从 options 里取。
-    if (provider !== 'trae') {
+    if (provider !== 'trae' && provider !== 'workbuddy') {
       yield {
         type: 'finish',
         reason: {
@@ -242,14 +294,14 @@ export function createAdapter({ store, logger = console } = {}) {
         }
         return
       }
-      const base = buildBaseBody(options, messages)
+      const base = buildBaseBody(options, messages, provider)
       let emitted = false
       let lastError = null
 
       candidates: for (const candidate of accounts.slice(0, 2)) {
         let account = candidate
         try {
-          account = await ensure(account)
+          account = await ensure(provider, account)
         } catch (error) {
           lastError = error
           logger.warn?.(`[free-trae] ${LABELS[provider]} 续期失败：${errorMessage(error)}`)
@@ -258,9 +310,11 @@ export function createAdapter({ store, logger = console } = {}) {
         for (let authAttempt = 0; authAttempt < 2; authAttempt++) {
           const emitter = new HarnessEmitter()
           const attemptAccount = account
-          const body = traePrepareBody(base)
+          const body = provider === 'workbuddy' ? workbuddyPrepareChat(base) : traePrepareBody(base)
           try {
-            const deltas = traeChatDeltas({ body, account: attemptAccount, signal })
+            const deltas = provider === 'workbuddy'
+              ? workbuddyChatDeltas({ body, account: attemptAccount, signal })
+              : traeChatDeltas({ body, account: attemptAccount, signal })
             for await (const delta of deltas) {
               if (delta.usage !== undefined) emitter.setUsage(delta.usage)
               if (delta.finishReason !== undefined) emitter.setFinish(delta.finishReason)
@@ -287,7 +341,7 @@ export function createAdapter({ store, logger = console } = {}) {
             // 401：续期后同一账号再试一次（只试一次，避免死循环）。
             if (status === 401 && authAttempt === 0) {
               try {
-                account = await forceRefresh(attemptAccount)
+                account = await forceRefresh(provider, attemptAccount)
                 logger.info?.(`[free-trae] ${LABELS[provider]} 已续期，重试一次`)
                 continue
               } catch (refreshError) {
@@ -351,7 +405,7 @@ export function createAdapter({ store, logger = console } = {}) {
     },
 
     async listModels(provider) {
-      return listTraeModels(provider)
+      return provider === 'workbuddy' ? listWorkbuddyModels(provider) : listTraeModels(provider)
     },
 
     resolveModel,

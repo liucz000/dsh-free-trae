@@ -61,14 +61,13 @@ function makeCtx({ withWebServer, withConnection, duplicate = false }) {
     logger: { info() {}, warn() {}, error() {} },
     llm: {
       registerAdapter(providers, value) {
-        assert.deepEqual(providers, ['trae'])
+        assert.deepEqual(providers, ['trae', 'workbuddy'])
         if (duplicate) throw new Error(`an adapter for provider "${providers[0]}" is already registered`)
         adapter = value
         return () => {}
       },
       registerConfigurableProviders(rows) {
-        assert.equal(rows.length, 1)
-        assert.equal(rows[0].provider, 'trae')
+        assert.deepEqual(rows.map(row => row.provider), ['trae', 'workbuddy'])
       },
     },
     inject(deps, callback) {
@@ -91,7 +90,7 @@ function makeCtx({ withWebServer, withConnection, duplicate = false }) {
 // ── 1. 桌面端：只有 connection ────────────────────────────────────────────
 const desktop = makeCtx({ withWebServer: false, withConnection: true })
 assert.equal(desktop.routes.length, 0, '桌面端不该依赖 webServer')
-assert.equal(desktop.fetchRoutes.size, 10, `桌面端应注册 10 条精确路由，实际 ${desktop.fetchRoutes.size}`)
+assert.equal(desktop.fetchRoutes.size, 13, `桌面端应注册 13 条精确路由，实际 ${desktop.fetchRoutes.size}`)
 
 async function callFetch(pathname, { method = 'GET', body } = {}) {
   const route = desktop.fetchRoutes.get(`/api/free-trae${pathname.split('?')[0]}`)
@@ -109,8 +108,14 @@ async function callFetch(pathname, { method = 'GET', body } = {}) {
 const dSummary = await callFetch('/summary')
 assert.equal(dSummary.status, 200)
 assert.equal(dSummary.json.accounts.trae.length, 0)
+assert.equal(dSummary.json.accounts.workbuddy.length, 0)
 assert.equal(dSummary.json.providers.trae.regions.length, 2)
-ok('桌面端 GET /summary')
+assert.deepEqual(dSummary.json.providers.workbuddy.modes, ['oauth', 'api-key'])
+assert.equal(dSummary.json.providers.workbuddy.label, 'WorkBuddy')
+assert.deepEqual(dSummary.json.checkin.workbuddy, {
+  enabled: false, time: '09:00', lastDay: '', lastRunAt: 0, lastTrigger: '', lastResults: [],
+})
+ok('桌面端 GET /summary（含 WorkBuddy）')
 
 const dUrl = await callFetch('/trae/login/url', { method: 'POST', body: { region: 'sg' } })
 assert.equal(dUrl.status, 200)
@@ -122,6 +127,45 @@ assert.equal(dModels.status, 200)
 assert.equal(dModels.json.provider, 'trae')
 assert.ok(dModels.json.models.length >= 4)
 ok('桌面端 GET /models')
+
+const dWbModels = await callFetch('/models?provider=workbuddy')
+assert.equal(dWbModels.status, 200)
+assert.equal(dWbModels.json.provider, 'workbuddy')
+assert.deepEqual(dWbModels.json.models, [])
+ok('桌面端 GET /models?provider=workbuddy（未登录为空）')
+
+const dWbKeyBad = await callFetch('/workbuddy/login/apikey', { method: 'POST', body: {} })
+assert.equal(dWbKeyBad.status, 400)
+const dWbKeyBlank = await callFetch('/workbuddy/login/apikey', { method: 'POST', body: { apiKey: '   ' } })
+assert.equal(dWbKeyBlank.status, 400)
+ok('桌面端 POST /workbuddy/login/apikey 缺 apiKey 400')
+
+const dWbKey = await callFetch('/workbuddy/login/apikey', {
+  method: 'POST',
+  body: { apiKey: 'wb-test-key-0123456789abcdef' },
+})
+assert.equal(dWbKey.status, 200)
+assert.equal(dWbKey.json.account.mode, 'api-key')
+assert.equal(dWbKey.json.account.canRefresh, false)
+assert.equal(dWbKey.json.account.refreshable, false)
+assert.equal(dWbKey.json.account.uid, 'anonymous_****')
+assert.equal(dWbKey.json.account.accessToken, undefined)
+assert.equal(dWbKey.json.summary.accounts.workbuddy.length, 1)
+assert.equal(dWbKey.json.summary.accounts.active.workbuddy, dWbKey.json.account.id)
+ok('桌面端 POST /workbuddy/login/apikey')
+
+const dWbCredits = await callFetch('/credits')
+assert.equal(dWbCredits.status, 200)
+assert.equal(dWbCredits.json.workbuddy.length, 1)
+assert.ok(dWbCredits.json.workbuddy[0].error.includes('API Key 不支持'))
+ok('桌面端 GET /credits（API Key 明确不支持）')
+
+const dWbRun = await callFetch('/checkin/run', { method: 'POST', body: { provider: 'workbuddy' } })
+assert.equal(dWbRun.status, 200)
+assert.equal(dWbRun.json.results.length, 1)
+assert.equal(dWbRun.json.results[0].status, 'unsupported')
+assert.ok(dWbRun.json.results[0].message.includes('API Key 不支持'))
+ok('桌面端 POST /checkin/run（API Key 返回不支持）')
 
 const dCredits = await callFetch('/credits')
 assert.equal(dCredits.status, 200)
@@ -136,12 +180,20 @@ const dCheckinBad = await callFetch('/checkin/config', { method: 'POST', body: {
 assert.equal(dCheckinBad.status, 400)
 ok('桌面端 POST /checkin/config 非法时间 400')
 
-const dCheckin = await callFetch('/checkin/config', { method: 'POST', body: { provider: 'trae', enabled: false, time: '09:30' } })
-assert.equal(dCheckin.status, 200)
-assert.equal(dCheckin.json.checkin.trae.time, '09:30')
-ok('桌面端 POST /checkin/config')
+const dCheckinTrae = await callFetch('/checkin/config', { method: 'POST', body: { provider: 'trae', enabled: false, time: '09:30' } })
+assert.equal(dCheckinTrae.status, 200)
+assert.equal(dCheckinTrae.json.checkin.trae.time, '09:30')
+ok('桌面端 POST /checkin/config（trae）')
 
-const dRun = await callFetch('/checkin/run', { method: 'POST', body: {} })
+const dCheckinWb = await callFetch('/checkin/config', { method: 'POST', body: { provider: 'workbuddy', enabled: true, time: '08:15' } })
+assert.equal(dCheckinWb.status, 200)
+assert.equal(dCheckinWb.json.checkin.workbuddy.enabled, true)
+assert.equal(dCheckinWb.json.checkin.workbuddy.time, '08:15')
+// 两个渠道的开关互不影响。
+assert.equal(dCheckinWb.json.checkin.trae.time, '09:30')
+ok('桌面端 POST /checkin/config（workbuddy 独立开关）')
+
+const dRun = await callFetch('/checkin/run', { method: 'POST', body: { provider: 'trae' } })
 assert.equal(dRun.status, 200)
 assert.deepEqual(dRun.json.results, [])
 ok('桌面端 POST /checkin/run（空账号）')

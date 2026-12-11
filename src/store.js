@@ -1,7 +1,7 @@
 /**
  * 账号库：~/.dsh/free-trae/accounts.json（0600）。
  *
- * 只存 TRAE 一个 provider 的账号。token 全部落在这个文件里，
+ * 存 TRAE 与 WorkBuddy 两个 provider 的账号。token 全部落在这个文件里，
  * 不上传、不打日志；HTTP 接口只返回掩码后的视图。
  *
  * @module src/store.js
@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-export const PROVIDERS = ['trae']
+export const PROVIDERS = ['trae', 'workbuddy']
 
 export function resolveDshHome() {
   const fromEnv = process.env.DSH_HOME
@@ -20,7 +20,7 @@ export function resolveDshHome() {
 }
 
 function emptyState() {
-  return { version: 1, active: { trae: '' }, trae: [] }
+  return { version: 1, active: { trae: '', workbuddy: '' }, trae: [], workbuddy: [] }
 }
 
 function emptyCheckinState() {
@@ -35,7 +35,7 @@ function emptyCheckinState() {
 }
 
 function emptySettings() {
-  return { version: 1, checkin: { trae: emptyCheckinState() } }
+  return { version: 1, checkin: { trae: emptyCheckinState(), workbuddy: emptyCheckinState() } }
 }
 
 function normalizeCheckinState(value) {
@@ -60,12 +60,33 @@ function normalizeSettings(value) {
   const checkin = value.checkin
   if (checkin === null || typeof checkin !== 'object') return settings
   // 旧版是单个扁平对象；读到时迁移成 trae 这一份。
-  if (!('trae' in checkin)) {
-    settings.checkin = { trae: normalizeCheckinState(checkin) }
+  if (!('trae' in checkin) && !('workbuddy' in checkin)) {
+    settings.checkin = { trae: normalizeCheckinState(checkin), workbuddy: emptyCheckinState() }
     return settings
   }
   settings.checkin.trae = normalizeCheckinState(checkin.trae)
+  settings.checkin.workbuddy = normalizeCheckinState(checkin.workbuddy)
   return settings
+}
+
+/** WorkBuddy 账号：auth 里放 token，其余字段保持扁平，便于 adapter 直接读。 */
+function normalizeWorkbuddyRow(row) {
+  const auth = row.auth !== null && typeof row.auth === 'object' ? row.auth : {}
+  return {
+    ...row,
+    uid: typeof row.uid === 'string' ? row.uid : '',
+    name: typeof row.name === 'string' ? row.name : '',
+    enterpriseId: typeof row.enterpriseId === 'string' ? row.enterpriseId : '',
+    endpoint: typeof row.endpoint === 'string' ? row.endpoint : '',
+    auth: {
+      accessToken: typeof auth.accessToken === 'string' ? auth.accessToken : '',
+      refreshToken: typeof auth.refreshToken === 'string' ? auth.refreshToken : '',
+      source: auth.source === 'api-key' ? 'api-key' : 'oauth',
+      expiresAt: Number(auth.expiresAt ?? 0) || 0,
+      refreshExpiresAt: Number(auth.refreshExpiresAt ?? 0) || 0,
+      domain: typeof auth.domain === 'string' ? auth.domain : '',
+    },
+  }
 }
 
 function normalizeState(value) {
@@ -75,6 +96,7 @@ function normalizeState(value) {
     const rows = Array.isArray(value[provider]) ? value[provider] : []
     state[provider] = rows.filter(row => row !== null && typeof row === 'object' && typeof row.id === 'string')
   }
+  state.workbuddy = state.workbuddy.map(normalizeWorkbuddyRow)
   const active = value.active !== null && typeof value.active === 'object' ? value.active : {}
   for (const provider of PROVIDERS) {
     const id = typeof active[provider] === 'string' ? active[provider] : ''
@@ -83,19 +105,34 @@ function normalizeState(value) {
   return state
 }
 
-/** 账号响应里绝不能出现 token / pat。 */
+/** 账号响应里绝不能出现 token / pat / API Key。 */
 export function publicAccount(provider, account) {
-  return {
+  const base = {
     id: account.id,
     provider,
     uid: account.uid ?? '',
     name: account.name ?? account.nickname ?? '',
     region: account.region ?? '',
-    expiresAt: Number(account.expiresAt ?? 0),
+    expiresAt: Number(account.expiresAt ?? account.auth?.expiresAt ?? 0),
     addedAt: Number(account.addedAt ?? 0),
     refreshable: typeof account.refreshToken === 'string' && account.refreshToken !== ''
       || typeof account.jobRefreshToken === 'string' && account.jobRefreshToken !== ''
       || typeof account.pat === 'string' && account.pat !== '',
+  }
+  if (provider !== 'workbuddy') return base
+  const auth = account.auth ?? {}
+  const apiKey = auth.source === 'api-key'
+  const canRefresh = apiKey === false && typeof auth.refreshToken === 'string' && auth.refreshToken !== ''
+  return {
+    ...base,
+    // API Key 账号的 uid 是「anonymous_ + 密钥后 8 位」，对外不展示密钥片段。
+    uid: apiKey ? 'anonymous_****' : base.uid,
+    name: account.name ?? 'WorkBuddy',
+    mode: apiKey ? 'api-key' : 'oauth',
+    enterpriseId: account.enterpriseId ?? '',
+    expiresAt: Number(auth.expiresAt ?? 0),
+    refreshable: canRefresh,
+    canRefresh,
   }
 }
 
@@ -184,9 +221,11 @@ export function createStore({ home = resolveDshHome(), dirName = 'free-trae' } =
   }
 
   function snapshot() {
+    const state = read()
     return {
-      active: { ...read().active },
-      trae: read().trae.map(row => publicAccount('trae', row)),
+      active: { ...state.active },
+      trae: state.trae.map(row => publicAccount('trae', row)),
+      workbuddy: state.workbuddy.map(row => publicAccount('workbuddy', row)),
     }
   }
 
@@ -220,6 +259,7 @@ export function createStore({ home = resolveDshHome(), dirName = 'free-trae' } =
     const checkinPatch = patch?.checkin ?? {}
     const checkin = {
       trae: { ...current.checkin.trae, ...(checkinPatch.trae ?? {}) },
+      workbuddy: { ...current.checkin.workbuddy, ...(checkinPatch.workbuddy ?? {}) },
     }
     return writeSettings({ ...current, ...patch, checkin })
   }

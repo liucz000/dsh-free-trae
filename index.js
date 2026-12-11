@@ -1,7 +1,9 @@
 /**
  * dsh-free-trae — Host 半身。
  *
- * 只做一条渠道：TRAE 国服 / 国际服（浏览器授权 + 手动粘贴回调）。
+ * 两条渠道：
+ *   - TRAE 国服 / 国际服（浏览器授权 + 手动粘贴回调）
+ *   - WorkBuddy（浏览器授权 + 轮询，或 API Key）
  *
  * 不包含其它任何渠道、任何中转/免登录池。账号与 token 只落在
  * `~/.dsh/free-trae/accounts.json`（0600），HTTP 接口只返回掩码视图。
@@ -14,6 +16,8 @@
  * @module dsh-free-trae
  */
 
+import crypto from 'node:crypto'
+
 import { createAdapter } from './src/adapter.js'
 import { createStore, resolveDshHome } from './src/store.js'
 import {
@@ -23,6 +27,16 @@ import {
   refreshAccount as traeRefreshAccount,
 } from './src/trae/auth.js'
 import { clearModelCache } from './src/trae/models.js'
+import {
+  apiKeyAccount as workbuddyApiKeyAccount,
+  validateApiKey as validateWorkbuddyApiKey,
+  buildLoginUrl as buildWorkbuddyLoginUrl,
+  completeLogin as completeWorkbuddyLogin,
+  pollAuthToken as pollWorkbuddyToken,
+  refreshAccount as workbuddyRefreshAccount,
+  requestAuthState as requestWorkbuddyAuthState,
+} from './src/workbuddy/auth.js'
+import { clearModelCache as clearWorkbuddyModelCache } from './src/workbuddy/models.js'
 import { publicAccount } from './src/store.js'
 import {
   collectCredits,
@@ -35,12 +49,17 @@ export const inject = ['llm']
 
 const API_PREFIX = '/api/free-trae'
 const MAX_BODY_BYTES = 1 << 20
+/** 浏览器授权的 state 只在内存里放这十分钟，登录完就删。 */
+const LOGIN_SESSION_MS = 10 * 60_000
 
 /** 设置页用到的全部接口：路径后缀 → 允许的方法。 */
 const ENDPOINTS = [
   { path: '/summary', methods: ['GET'] },
   { path: '/trae/login/url', methods: ['POST'] },
   { path: '/trae/login', methods: ['POST'] },
+  { path: '/workbuddy/login/url', methods: ['POST'] },
+  { path: '/workbuddy/login/poll', methods: ['GET'] },
+  { path: '/workbuddy/login/apikey', methods: ['POST'] },
   { path: '/accounts/active', methods: ['POST'] },
   { path: '/accounts/remove', methods: ['POST'] },
   { path: '/accounts/refresh', methods: ['POST'] },
@@ -67,21 +86,28 @@ function parseBody(text) {
   }
 }
 
-/** 只接受 trae；其它值返回空串。 */
+/** 只接受 trae / workbuddy；其它值返回空串。 */
 function providerOf(value) {
-  return value === 'trae' ? 'trae' : ''
+  return value === 'trae' || value === 'workbuddy' ? value : ''
 }
 
 /**
  * 与传输方式无关的路由：输入方法、路径、查询串和已解析的请求体，输出状态码与 JSON。
- * @param {{ store: object, logger: object, adapter: object }} deps
+ * @param {{ store: object, logger: object, adapter: object, checkin: object, sessions?: Map }} deps
  */
-export function createRouter({ store, logger, adapter, checkin }) {
+export function createRouter({ store, logger, adapter, checkin, sessions = new Map() }) {
+  function pruneSessions(now = Date.now()) {
+    for (const [id, entry] of sessions) {
+      if (now - Number(entry?.at ?? 0) > LOGIN_SESSION_MS) sessions.delete(id)
+    }
+  }
+
   function summary() {
     return {
       ok: true,
       providers: {
         trae: { label: 'TRAE', regions: regionList(TRAE_REGIONS) },
+        workbuddy: { label: 'WorkBuddy', modes: ['oauth', 'api-key'], regions: [] },
       },
       accounts: store.snapshot(),
       checkin: store.settings().checkin,
@@ -113,31 +139,70 @@ export function createRouter({ store, logger, adapter, checkin }) {
         return send(200, { ok: true, account: publicAccount('trae', account), summary: summary() })
       }
 
+      if (method === 'POST' && routePath === '/workbuddy/login/url') {
+        const issued = await requestWorkbuddyAuthState()
+        pruneSessions()
+        const sessionId = crypto.randomBytes(16).toString('hex')
+        sessions.set(sessionId, { state: issued.state, at: Date.now() })
+        return send(200, { ok: true, sessionId, url: buildWorkbuddyLoginUrl(issued.authUrl) })
+      }
+
+      if (method === 'GET' && routePath === '/workbuddy/login/poll') {
+        const sessionId = String(query.get('id') ?? '').trim()
+        const entry = sessions.get(sessionId)
+        if (entry === undefined || Date.now() - Number(entry.at ?? 0) > LOGIN_SESSION_MS) {
+          sessions.delete(sessionId)
+          return send(404, { error: '登录会话不存在或已过期，请重新生成授权链接' })
+        }
+        const result = await pollWorkbuddyToken(entry.state)
+        if (result.pending === true) return send(200, { ok: true, status: 'pending' })
+        const account = await completeWorkbuddyLogin(result.token)
+        sessions.delete(sessionId)
+        store.add('workbuddy', account)
+        clearWorkbuddyModelCache()
+        return send(200, { ok: true, status: 'ok', account: publicAccount('workbuddy', account), summary: summary() })
+      }
+
+      if (method === 'POST' && routePath === '/workbuddy/login/apikey') {
+        const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
+        if (apiKey === '') {
+          return send(400, { error: '请粘贴 WorkBuddy API Key（在 https://www.workbuddy.cn/profile/keys 生成）' })
+        }
+        const account = workbuddyApiKeyAccount(apiKey)
+        const check = await validateWorkbuddyApiKey(account)
+        if (check.ok !== true) return send(400, { error: check.message ?? 'WorkBuddy API Key 无效' })
+        store.add('workbuddy', account)
+        clearWorkbuddyModelCache()
+        return send(200, { ok: true, account: publicAccount('workbuddy', account), summary: summary() })
+      }
+
       if (method === 'POST' && routePath === '/accounts/active') {
         const provider = providerOf(body.provider)
-        if (provider === '') return send(400, { error: 'provider 必须是 trae' })
+        if (provider === '') return send(400, { error: 'provider 必须是 trae 或 workbuddy' })
         if (!store.select(provider, String(body.id ?? ''))) return send(404, { error: '账号不存在' })
         return send(200, summary())
       }
 
       if (method === 'POST' && routePath === '/accounts/remove') {
         const provider = providerOf(body.provider)
-        if (provider === '') return send(400, { error: 'provider 必须是 trae' })
+        if (provider === '') return send(400, { error: 'provider 必须是 trae 或 workbuddy' })
         const removed = store.remove(provider, String(body.id ?? ''))
         return send(removed ? 200 : 404, removed ? summary() : { error: '账号不存在' })
       }
 
       if (method === 'POST' && routePath === '/accounts/refresh') {
         const provider = providerOf(body.provider)
-        if (provider === '') return send(400, { error: 'provider 必须是 trae' })
+        if (provider === '') return send(400, { error: 'provider 必须是 trae 或 workbuddy' })
         const account = store.list(provider).find(row => row.id === String(body.id ?? ''))
         if (account === undefined) return send(404, { error: '账号不存在' })
-        const updated = await traeRefreshAccount(account, { store })
+        const updated = provider === 'workbuddy'
+          ? await workbuddyRefreshAccount(account, { store })
+          : await traeRefreshAccount(account, { store })
         return send(200, { ok: true, account: publicAccount(provider, updated), summary: summary() })
       }
 
       if (method === 'GET' && routePath === '/models') {
-        const provider = 'trae'
+        const provider = providerOf(query.get('provider') ?? '') || 'trae'
         const models = await adapter.listModels(provider)
         return send(200, {
           ok: true,
@@ -156,7 +221,7 @@ export function createRouter({ store, logger, adapter, checkin }) {
 
       if (method === 'POST' && routePath === '/checkin/config') {
         const provider = providerOf(body.provider)
-        if (provider === '') return send(400, { error: 'provider 必须是 trae' })
+        if (provider === '') return send(400, { error: 'provider 必须是 trae 或 workbuddy' })
         const enabled = body.enabled === true
         const time = normalizeTime(body.time)
         if (time === null) return send(400, { error: '签到时间格式应为 HH:mm' })
@@ -282,18 +347,19 @@ export function apply(ctx, config = {}) {
   // 别的实例占着就会抛错，这里跳过即可，让本实例的其它能力照常工作。
   const registrations = []
   try {
-    registrations.push(ctx.llm.registerAdapter(['trae'], adapter))
+    registrations.push(ctx.llm.registerAdapter(['trae', 'workbuddy'], adapter))
   } catch (error) {
-    logger.warn?.(`[dsh-free-trae] 适配器 provider「trae」已被占用，跳过：${textOf(error)}`)
+    logger.warn?.(`[dsh-free-trae] 适配器 provider「trae / workbuddy」已被占用，跳过：${textOf(error)}`)
   }
 
   const directoryEntries = [
     { provider: 'trae', displayName: 'TRAE', settingsNs, settingsPath: [] },
+    { provider: 'workbuddy', displayName: 'WorkBuddy', settingsNs, settingsPath: [] },
   ]
   try {
     ctx.llm.registerConfigurableProviders?.(directoryEntries)
   } catch (error) {
-    logger.warn?.(`[dsh-free-trae] 模型页条目「trae」已被占用，跳过：${textOf(error)}`)
+    logger.warn?.(`[dsh-free-trae] 模型页条目「trae / workbuddy」已被占用，跳过：${textOf(error)}`)
   }
 
   const router = createRouter({ store, logger, adapter, checkin })
