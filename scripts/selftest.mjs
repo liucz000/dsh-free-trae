@@ -334,6 +334,17 @@ test('WorkBuddy 模型目录解析', () => {
   // 回落接口：{models} 与裸数组都接受，同样过滤媒体模型。
   assert.deepEqual(wbParseEnterpriseModels({ models: [{ id: 'x', tags: ['image-to-video'] }, { id: 'y' }] }).map(model => model.id), ['y'])
   assert.deepEqual(wbParseEnterpriseModels([{ id: 'z' }]).map(model => model.id), ['z'])
+  // 信封 {code,data:{models}} 也要能拆开（WorkBuddy 实际返回这一层）。
+  assert.deepEqual(
+    wbParseEnterpriseModels({ code: 0, data: { models: [{ id: 'p' }, { id: 'q' }] } }).map(model => model.id),
+    ['p', 'q'],
+  )
+  // 字段漂移：models 用 modelId，且 cli 清单对不上时仍要列出全部模型。
+  assert.deepEqual(
+    wbParseConfigModels({ data: { models: [{ modelId: 'm1' }, { modelId: 'm2' }], agents: [{ name: 'cli', models: ['other'] }] } })
+      .map(model => model.id),
+    ['m1', 'm2'],
+  )
 })
 
 test('WorkBuddy 请求体整形', () => {

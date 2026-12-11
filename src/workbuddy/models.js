@@ -28,9 +28,18 @@ function isMedia(model) {
   return tags.some(tag => tag === 'text-to-image' || MEDIA_TAG.test(tag))
 }
 
+function modelIdOf(entry) {
+  if (entry === null || typeof entry !== 'object') return ''
+  for (const key of ['id', 'modelId', 'model_id', 'key', 'name']) {
+    const value = entry[key]
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return ''
+}
+
 function toModel(entry) {
-  const id = String(entry?.id ?? '').trim()
-  const name = String(entry?.name ?? '').trim() || id
+  const id = modelIdOf(entry)
+  const name = String(entry?.name ?? entry?.displayName ?? entry?.display_name ?? '').trim() || id
   const contextWindow = Number(entry?.maxInputTokens ?? entry?.max_input_tokens ?? entry?.contextWindow ?? 0)
   return {
     id,
@@ -40,34 +49,48 @@ function toModel(entry) {
   }
 }
 
+/** 有些接口把业务数据包在 `data`（或 `result`）里，统一拆一层。 */
+function unwrap(payload) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload
+  for (const key of ['data', 'result']) {
+    const inner = payload[key]
+    if (inner !== null && typeof inner === 'object' && !Array.isArray(inner)) return inner
+  }
+  return payload
+}
+
 /** `/v3/config` → 模型清单（按 cli agent 的顺序，过滤媒体模型）。 */
 export function parseConfigModels(payload) {
-  const data = payload?.data !== null && typeof payload?.data === 'object' && Array.isArray(payload.data.models)
-    ? payload.data
-    : payload
+  const data = unwrap(payload)
   const models = (Array.isArray(data?.models) ? data.models : [])
-    .filter(model => model !== null && typeof model === 'object' && typeof model.id === 'string' && model.id !== '')
+    .filter(model => model !== null && typeof model === 'object' && modelIdOf(model) !== '')
   if (models.length === 0) return []
-  const byId = new Map(models.map(model => [model.id, model]))
+  const byId = new Map()
+  for (const model of models) byId.set(modelIdOf(model), model)
   const cli = (Array.isArray(data?.agents) ? data.agents : []).find(agent => agent?.name === 'cli')
   const ids = []
   const push = id => {
-    if (typeof id !== 'string' || id === '' || ids.includes(id) || !byId.has(id)) return
+    if (typeof id !== 'string' || id === '' || ids.includes(id)) return
     ids.push(id)
   }
-  if (Array.isArray(cli?.models)) for (const id of cli.models) push(id)
-  else for (const model of models) push(model.id)
-  for (const model of models) {
-    if (model.id.startsWith('custom:')) push(model.id)
+  if (Array.isArray(cli?.models)) for (const id of cli.models) push(String(id))
+  // cli 清单和 models 的 key 对不上时（字段改名等），直接用完整清单，避免整组消失。
+  if (ids.length === 0 || ids.every(id => !byId.has(id))) {
+    for (const model of models) push(modelIdOf(model))
   }
-  return ids.map(id => byId.get(id)).filter(model => !isMedia(model)).map(toModel)
+  for (const model of models) {
+    if (modelIdOf(model).startsWith('custom:')) push(modelIdOf(model))
+  }
+  const rows = ids.map(id => byId.get(id)).filter(model => model !== undefined && model !== null)
+  return rows.filter(model => !isMedia(model)).map(toModel)
 }
 
-/** `/v2/enterprises/personal/models` → 模型清单；返回 `{models}` 或裸数组都接受。 */
+/** `/v2/enterprises/personal/models` → 模型清单；`{data:{models}}`、`{models}`、裸数组都接受。 */
 export function parseEnterpriseModels(payload) {
-  const list = Array.isArray(payload?.models) ? payload.models : (Array.isArray(payload) ? payload : [])
+  const data = unwrap(payload)
+  const list = Array.isArray(data?.models) ? data.models : (Array.isArray(data) ? data : [])
   return list
-    .filter(model => model !== null && typeof model === 'object' && typeof model.id === 'string' && model.id !== '')
+    .filter(model => model !== null && typeof model === 'object' && modelIdOf(model) !== '')
     .filter(model => !isMedia(model))
     .map(toModel)
 }
@@ -117,10 +140,55 @@ export async function fetchModels(account, { signal, force = false, logger } = {
     return []
   }
   cache.set(key, { at: Date.now(), models })
+  logger?.info?.(`[free-trae] WorkBuddy 模型目录：${models.length} 个`)
   return models
 }
 
 /** 登录/退出后清缓存，避免拿旧账号的目录。 */
 export function clearModelCache() {
   cache.clear()
+}
+
+async function probe(account, path, parser, signal) {
+  try {
+    const response = await request(`${baseOf(account)}${path}`, {
+      method: 'GET',
+      headers: apiHeaders(account),
+      timeoutMs: 20_000,
+      signal,
+    })
+    const json = response.json
+    const data = unwrap(json)
+    const models = Array.isArray(data?.models) ? data.models : (Array.isArray(data) ? data : [])
+    return {
+      status: response.status,
+      code: json?.code ?? null,
+      msg: String(json?.msg ?? '').slice(0, 160),
+      topKeys: json !== null && typeof json === 'object' ? Object.keys(json).slice(0, 12) : [],
+      dataKeys: data !== null && typeof data === 'object' && !Array.isArray(data) ? Object.keys(data).slice(0, 12) : [],
+      modelCount: models.length,
+      sample: models.slice(0, 5).map(item => modelIdOf(item) || '?'),
+      agents: Array.isArray(data?.agents) ? data.agents.map(agent => String(agent?.name ?? '')).slice(0, 8) : [],
+      parsed: parser(json).length,
+      text: response.ok ? '' : String(response.text ?? '').slice(0, 200),
+    }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** 诊断用：分别探两个目录接口，返回结构与条数（不含任何 token）。 */
+export async function diagnoseModels(account, { signal } = {}) {
+  return {
+    account: {
+      mode: account?.auth?.source === 'api-key' ? 'api-key' : 'oauth',
+      uid: String(account?.uid ?? ''),
+      enterpriseId: String(account?.enterpriseId ?? ''),
+      domain: String(account?.auth?.domain ?? ''),
+      expiresAt: Number(account?.auth?.expiresAt ?? 0),
+      canRefresh: typeof account?.auth?.refreshToken === 'string' && account.auth.refreshToken !== '',
+    },
+    config: await probe(account, EP_CONFIG, parseConfigModels, signal),
+    personal: await probe(account, EP_PERSONAL_MODELS, parseEnterpriseModels, signal),
+  }
 }

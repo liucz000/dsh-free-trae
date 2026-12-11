@@ -36,7 +36,7 @@ import {
   refreshAccount as workbuddyRefreshAccount,
   requestAuthState as requestWorkbuddyAuthState,
 } from './src/workbuddy/auth.js'
-import { clearModelCache as clearWorkbuddyModelCache } from './src/workbuddy/models.js'
+import { clearModelCache as clearWorkbuddyModelCache, diagnoseModels as diagnoseWorkbuddyModels } from './src/workbuddy/models.js'
 import { publicAccount } from './src/store.js'
 import {
   collectCredits,
@@ -60,6 +60,7 @@ const ENDPOINTS = [
   { path: '/workbuddy/login/url', methods: ['POST'] },
   { path: '/workbuddy/login/poll', methods: ['GET'] },
   { path: '/workbuddy/login/apikey', methods: ['POST'] },
+  { path: '/workbuddy/debug', methods: ['GET'] },
   { path: '/accounts/active', methods: ['POST'] },
   { path: '/accounts/remove', methods: ['POST'] },
   { path: '/accounts/refresh', methods: ['POST'] },
@@ -174,6 +175,24 @@ export function createRouter({ store, logger, adapter, checkin, sessions = new M
         store.add('workbuddy', account)
         clearWorkbuddyModelCache()
         return send(200, { ok: true, account: publicAccount('workbuddy', account), summary: summary() })
+      }
+
+      if (method === 'GET' && routePath === '/workbuddy/debug') {
+        const account = store.current('workbuddy')
+        if (account === null || account === undefined) return send(200, { ok: true, loggedIn: false })
+        let listed = []
+        try {
+          listed = await adapter.listModels('workbuddy')
+        } catch (error) {
+          return send(200, { ok: true, loggedIn: true, ...(await diagnoseWorkbuddyModels(account)), listedError: textOf(error) })
+        }
+        return send(200, {
+          ok: true,
+          loggedIn: true,
+          ...(await diagnoseWorkbuddyModels(account)),
+          listed: listed.length,
+          listedIds: listed.slice(0, 8).map(model => model.id),
+        })
       }
 
       if (method === 'POST' && routePath === '/accounts/active') {

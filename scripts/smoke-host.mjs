@@ -90,7 +90,7 @@ function makeCtx({ withWebServer, withConnection, duplicate = false }) {
 // ── 1. 桌面端：只有 connection ────────────────────────────────────────────
 const desktop = makeCtx({ withWebServer: false, withConnection: true })
 assert.equal(desktop.routes.length, 0, '桌面端不该依赖 webServer')
-assert.equal(desktop.fetchRoutes.size, 13, `桌面端应注册 13 条精确路由，实际 ${desktop.fetchRoutes.size}`)
+assert.equal(desktop.fetchRoutes.size, 14, `桌面端应注册 14 条精确路由，实际 ${desktop.fetchRoutes.size}`)
 
 async function callFetch(pathname, { method = 'GET', body } = {}) {
   const route = desktop.fetchRoutes.get(`/api/free-trae${pathname.split('?')[0]}`)
