@@ -34,6 +34,7 @@ import {
 import {
   parseConfigModels as wbParseConfigModels,
   parseEnterpriseModels as wbParseEnterpriseModels,
+  creditLabel as wbCreditLabel,
 } from '../src/workbuddy/models.js'
 import { chunkDelta as wbChunkDelta, prepareChat as wbPrepareChat } from '../src/workbuddy/upstream.js'
 import {
@@ -345,6 +346,20 @@ test('WorkBuddy 模型目录解析', () => {
       .map(model => model.id),
     ['m1', 'm2'],
   )
+
+  // 倍率：数字 / 「0.5 credits」/ 0 / 缺失。
+  assert.equal(wbCreditLabel(0.5), '×0.5')
+  assert.equal(wbCreditLabel('0.5 credits'), '×0.5')
+  assert.equal(wbCreditLabel('1x'), '×1')
+  assert.equal(wbCreditLabel(0), '免费')
+  assert.equal(wbCreditLabel(null), '')
+  assert.equal(wbCreditLabel('限时免费'), '限时免费')
+  const priced = wbParseConfigModels({
+    data: { models: [{ id: 'wb-1', name: 'WB One', credits: '0.5 credits', supportsReasoning: true, supportsToolCall: true }] },
+  })
+  assert.equal(priced[0].credits, '0.5 credits')
+  assert.equal(priced[0].supportsReasoning, true)
+  assert.equal(priced[0].supportsToolCall, true)
 })
 
 test('WorkBuddy 请求体整形', () => {

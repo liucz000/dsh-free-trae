@@ -41,12 +41,37 @@ function toModel(entry) {
   const id = modelIdOf(entry)
   const name = String(entry?.name ?? entry?.displayName ?? entry?.display_name ?? '').trim() || id
   const contextWindow = Number(entry?.maxInputTokens ?? entry?.max_input_tokens ?? entry?.contextWindow ?? 0)
+  const description = String(
+    entry?.descriptionZh ?? entry?.description_zh ?? entry?.descriptionEn ?? entry?.description_en ?? '',
+  ).trim()
   return {
     id,
     name,
     tags: Array.isArray(entry?.tags) ? entry.tags.map(String) : [],
     contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0,
+    credits: entry?.credits ?? entry?.credit ?? entry?.creditsCost ?? null,
+    description,
+    supportsReasoning: entry?.supportsReasoning === true,
+    supportsImages: entry?.supportsImages === true,
+    supportsToolCall: entry?.supportsToolCall === true,
+    isDefault: entry?.isDefault === true,
   }
+}
+
+/**
+ * WorkBuddy 的 `credits` 可能是数字，也可能是「0.5 credits」这类字符串。
+ * 统一成 `×0.5` / `免费`；解析不出数字就原样返回。
+ */
+export function creditLabel(value) {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value === 0 ? '免费' : `×${String(value)}`
+  }
+  const text = String(value).trim()
+  if (text === '') return ''
+  const match = text.match(/(\d+(?:\.\d+)?)/)
+  if (match === null) return text
+  return Number(match[1]) === 0 ? '免费' : `×${match[1]}`
 }
 
 /** 有些接口把业务数据包在 `data`（或 `result`）里，统一拆一层。 */
@@ -168,6 +193,10 @@ async function probe(account, path, parser, signal) {
       dataKeys: data !== null && typeof data === 'object' && !Array.isArray(data) ? Object.keys(data).slice(0, 12) : [],
       modelCount: models.length,
       sample: models.slice(0, 5).map(item => modelIdOf(item) || '?'),
+      sampleCredits: models.slice(0, 5).map(item => (item?.credits ?? null)),
+      modelKeys: models.length > 0 && models[0] !== null && typeof models[0] === 'object'
+        ? Object.keys(models[0]).slice(0, 20)
+        : [],
       agents: Array.isArray(data?.agents) ? data.agents.map(agent => String(agent?.name ?? '')).slice(0, 8) : [],
       parsed: parser(json).length,
       text: response.ok ? '' : String(response.text ?? '').slice(0, 200),

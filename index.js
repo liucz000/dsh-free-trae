@@ -229,6 +229,8 @@ export function createRouter({ store, logger, adapter, checkin, sessions = new M
           models: models.map(model => ({
             id: model.id,
             name: model.name,
+            description: model.description,
+            badge: model.badge,
             contextWindow: Number(model.context?.contextWindow ?? 0) || undefined,
           })),
         })

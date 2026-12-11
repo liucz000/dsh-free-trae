@@ -22,7 +22,7 @@ import {
   ensureFresh as workbuddyEnsureFresh,
   refreshAccount as workbuddyRefreshAccount,
 } from './workbuddy/auth.js'
-import { fetchModels as workbuddyFetchModels } from './workbuddy/models.js'
+import { creditLabel, fetchModels as workbuddyFetchModels } from './workbuddy/models.js'
 import { chatDeltas as workbuddyChatDeltas, prepareChat as workbuddyPrepareChat } from './workbuddy/upstream.js'
 
 const LABELS = { trae: 'TRAE', workbuddy: 'WorkBuddy' }
@@ -208,14 +208,26 @@ export function createAdapter({ store, logger = console } = {}) {
     }
   }
 
-  /** WorkBuddy 模型 → 宿主条目。上游不给倍率，不画价格标签。 */
+  /** WorkBuddy 模型 → 宿主条目；上游给 `credits` 时显示倍率，没给就不画。 */
   function workbuddyModelInfo(provider, model) {
+    const credit = creditLabel(model.credits)
+    const caps = [
+      model.supportsReasoning === true ? '推理' : '',
+      model.supportsImages === true ? '视觉' : '',
+      model.supportsToolCall === true ? '工具' : '',
+    ].filter(text => text !== '')
+    const description = ['WorkBuddy']
+    if (credit !== '') description.push(`积分 ${credit}`)
+    if (caps.length > 0) description.push(caps.join('/'))
     return {
       provider,
       id: model.id,
       name: model.name !== '' ? model.name : model.id,
-      description: 'WorkBuddy 内置模型',
-      inputModalities: ['text'],
+      description: description.join(' · '),
+      inputModalities: model.supportsImages === true ? ['text', 'image'] : ['text'],
+      ...(credit === '' ? {} : {
+        badge: { text: credit, tone: credit === '免费' ? 'success' : 'info' },
+      }),
     }
   }
 
